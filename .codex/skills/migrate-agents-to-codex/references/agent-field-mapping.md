@@ -21,6 +21,8 @@ into native Codex agent outputs, with TOML as the preferred target format.
 | `tools: Read, Write, Edit, Bash, ...` | `## Recommended Sandbox` | Infer mode from tool profile (see Sandbox Inference below) |
 | `disallowedTools: Edit, Write` | `## Constraints` | "Do not edit files" or "Read-only: do not modify code" |
 | `disallowedTools: Bash` | `## Constraints` | "Do not execute shell commands" |
+| `mcpServers` | Project `.codex/config.toml` proposal + review signal | Agent-local server definitions are source dependency evidence. Do not synthesize inline server blocks in generated agents. |
+| `permissionMode` | Runtime Configuration note or sandbox/approval guidance | Apply value-specific handling in Lifecycle Fields; do not blanket-preserve. |
 
 ### Model & Effort Fields
 
@@ -46,9 +48,18 @@ authoritative migration policy for sub-agent conversion.
 | Claude Field | Codex Target | Rule |
 |---|---|---|
 | `hooks.Stop` | `## Completion Gate` | Extract command, describe as parent verification: "Parent workflow must run: `npm run build && npm run lint`" |
+| non-`Stop` `hooks` | Parent workflow gate or Tier 3 signal | Agent-local hooks do not execute in Codex agent files. Convert only verified completion checks; lifecycle, prompt, permission, or tool hooks require manual redesign. |
 | `maxTurns: 30` | `## Runtime Configuration` | "Suggested turn limit: ~30" (advisory, not enforced) |
 | `initialPrompt: "Run memory..."` | `## Initial Action` | Convert to prose: "On spawn, immediately: [action]" |
-| `permissionMode: dontAsk` | **Dropped** | No per-agent equivalent. Note in Runtime Configuration if relevant. |
+| `prompt` | TOML `developer_instructions` or source body | CLI-defined/session-local agents can be materialized as `.codex/agents/*.toml` only when reusable. Record as review signal. |
+| `background: true` | Parent-owned `spawn_agent` lifecycle | Preserve concurrency only when the parent can make progress independently. Otherwise document synchronous execution loss. Tier 3 signal. |
+| `isolation: worktree` | Manual worktree setup or disjoint file ownership | No custom-agent file equivalent. Treat as a Tier 3 review signal before migration. |
+| `permissionMode: default` | Advisory default approval behavior | Usually drop after sandbox inference. Record as review signal. |
+| `permissionMode: plan` | Read-only planning behavior | Prefer `read-only` sandbox and no file edits unless parent explicitly authorizes later work. |
+| `permissionMode: acceptEdits` | Workspace-write with warning | Requires human review because edit acceptance semantics are not a Codex agent-file primitive. |
+| `permissionMode: auto` | Advisory automation intent | Preserve as review signal only; do not bypass approvals. |
+| `permissionMode: dontAsk` | Auto-deny/advisory constraint | No per-agent equivalent. Preserve as constraints text when relevant. |
+| `permissionMode: bypassPermissions` | Unsafe permission bypass | Tier 3 review signal; never translate into broader sandbox automatically. |
 
 ### Knowledge Fields
 
@@ -148,6 +159,9 @@ Source of truth:
   `tools:` list.
 - Project-level `.codex/config.toml` is the source of truth for whether those
   dependencies are satisfied in this migration workflow.
+- Claude `mcpServers` frontmatter is detection evidence for manual config work.
+  Inline server definitions must become project-level config proposals or
+  review notes, not embedded server blocks in generated agent TOML.
 
 ---
 
@@ -158,15 +172,22 @@ For agents that coordinate other agents (example-agent-m, team-lead mode):
 | Claude Primitive | Codex Equivalent | Notes |
 |---|---|---|
 | `TaskCreate` (spawn sub-agent) | `spawn_agent` | Isolated container, no shared state |
-| `TaskGet` / `TaskOutput` | `wait_agent` | Blocks until sub-agent returns |
-| `SendMessage` | `send_input` | Send message to running sub-agent |
-| `TeamCreate` | Multiple `spawn_agent` | No team concept; manager mediates |
-| `TaskStop` | `close_agent` | Terminate sub-agent |
+| `TaskGet` / `TaskOutput` -> `wait_agent` | `wait_agent` | Blocks until sub-agent returns |
+| `SendMessage` -> parent-owned `send_input` | parent-owned `send_input` | Codex has no peer-to-peer team mailbox. Team messaging must become parent-mediated coordination. |
+| `TeamCreate` -> multiple `spawn_agent` calls | Multiple `spawn_agent` | No team concept; manager mediates |
+| `TaskStop` -> `close_agent` | `close_agent` | Terminate sub-agent |
 | `TaskList` | `update_plan` | Track progress locally |
 | `TodoWrite` | `update_plan` | Task tracking |
+| Agent Teams | Multiple `spawn_agent` calls plus parent plan | Experimental Claude teams have team lead, teammates, shared task list, and peer messaging. Treat as Tier 3, not a synonym for simple subagents. |
+| Team shared task list | Parent-owned `update_plan` plus worker result contracts | Codex progress state is parent-local. Preserve dependencies and task ownership in the manager prompt. |
 
 **Key difference:** Claude teams have peer-to-peer messaging. Codex sub-agents
 are isolated — all coordination goes through the parent (manager pattern).
+
+Agent-local hooks, `background`, `isolation: worktree`, and Agent Teams are
+classification signals before they are transformation targets. They may be
+preserved only through explicit parent orchestration, not by adding fields to a
+custom-agent TOML file.
 
 ---
 
@@ -227,8 +248,10 @@ Fields with no Codex equivalent and no practical workaround:
 | Lost Field | Impact | Mitigation |
 |---|---|---|
 | `color` | Cosmetic only | None needed |
-| `permissionMode: dontAsk` | When present in source frontmatter | Note in Runtime Configuration as advisory |
+| `permissionMode` values | No exact per-agent permission primitive | Use value-specific sandbox/approval guidance; flag risky values for review |
 | Per-agent `maxTurns` enforcement | Advisory only in Codex | Document in Runtime Configuration |
 | Per-agent tool allowlists | Codex infers from sandbox | Use Constraints section for behavioral limits |
 | Per-agent lifecycle hooks | No hook system per agent | Parent workflow owns verification gates |
 | Peer-to-peer team messaging | Codex sub-agents are isolated | Manager-mediated orchestration only |
+| `background` execution | Custom-agent files do not schedule concurrent work | Parent workflow decides whether to wait immediately |
+| `isolation: worktree` | No custom-agent field equivalent | Manual worktree setup or disjoint file ownership |

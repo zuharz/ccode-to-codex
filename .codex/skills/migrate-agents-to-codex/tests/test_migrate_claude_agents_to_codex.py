@@ -209,6 +209,172 @@ skills:
             result["blockers"],
         )
 
+    def test_agent_lifecycle_isolation_and_team_surfaces_classify_as_tier_3_signals(self) -> None:
+        config_text = """
+        [mcp_servers.example-server-f]
+        url = "https://example.invalid/mcp"
+        """
+        agents = {
+            "team-agent": """---
+description: Example team agent.
+tools: Read
+background: true
+isolation: worktree
+hooks:
+  SubagentStart:
+    - command: echo start
+---
+## Coordination
+
+Agent Teams use a Team Lead, teammate peer-to-peer messaging, and a shared task list.
+""",
+        }
+
+        with temporary_repo(config_text, agents):
+            exit_code, result = MODULE.execute_migration(
+                dry_run=True,
+                agent="team-agent",
+                all_agents=False,
+                force=False,
+                output_format="toml",
+            )
+
+        classification = result["items"][0]["classification"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(classification["tier"], 3)
+        self.assertIn("background subagent lifecycle", classification["signals"])
+        self.assertIn("isolation: worktree", classification["signals"])
+        self.assertIn("agent-local non-Stop hooks", classification["signals"])
+        self.assertIn("Agent Teams coordination", classification["signals"])
+
+    def test_agent_review_only_surfaces_do_not_change_mcp_preflight_behavior(self) -> None:
+        config_text = """
+        [mcp_servers.example-server-f]
+        url = "https://example.invalid/mcp"
+        """
+        agents = {
+            "review-agent": """---
+description: Example review agent.
+tools: Read
+mcpServers:
+  example-server-g:
+    command: node
+permissionMode: plan
+prompt: Inspect the requested files.
+---
+## Output Format
+
+- Return structured results.
+""",
+        }
+
+        with temporary_repo(config_text, agents):
+            exit_code, result = MODULE.execute_migration(
+                dry_run=True,
+                agent="review-agent",
+                all_agents=False,
+                force=False,
+                output_format="toml",
+            )
+
+        classification = result["items"][0]["classification"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(classification["tier"], 1)
+        self.assertEqual(classification["required_mcp_servers"], [])
+        self.assertEqual(classification["missing_mcp_servers"], [])
+        self.assertIn("mcpServers field requires project config review", classification["signals"])
+        self.assertIn("permissionMode: plan", classification["signals"])
+        self.assertIn("prompt field requires developer_instructions review", classification["signals"])
+        self.assertNotIn("risky permissionMode requires Tier 3 review", classification["signals"])
+
+    def test_bypass_permissions_mode_requires_tier_3_without_sandbox_escalation(self) -> None:
+        agents = {
+            "bypass-agent": """---
+description: Example read-only agent.
+tools: Read
+permissionMode: bypassPermissions
+---
+## Output Format
+
+- Return structured results.
+""",
+        }
+
+        with temporary_repo("", agents):
+            exit_code, result = MODULE.execute_migration(
+                dry_run=True,
+                agent="bypass-agent",
+                all_agents=False,
+                force=False,
+                output_format="toml",
+            )
+
+        classification = result["items"][0]["classification"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(classification["tier"], 3)
+        self.assertIn("permissionMode: bypassPermissions", classification["signals"])
+        self.assertIn("risky permissionMode requires Tier 3 review", classification["signals"])
+        self.assertEqual(classification["required_mcp_servers"], [])
+        self.assertEqual(classification["missing_mcp_servers"], [])
+        self.assertEqual(result["blockers"], [])
+        self.assertEqual(classification["sandbox_recommendation"], "read-only")
+
+    def test_accept_edits_mode_requires_tier_3_review(self) -> None:
+        agents = {
+            "accept-edits-agent": """---
+description: Example read-only agent.
+tools: Read
+permissionMode: acceptEdits
+---
+## Output Format
+
+- Return structured results.
+""",
+        }
+
+        with temporary_repo("", agents):
+            exit_code, result = MODULE.execute_migration(
+                dry_run=True,
+                agent="accept-edits-agent",
+                all_agents=False,
+                force=False,
+                output_format="toml",
+            )
+
+        classification = result["items"][0]["classification"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(classification["tier"], 3)
+        self.assertIn("permissionMode: acceptEdits", classification["signals"])
+        self.assertIn("risky permissionMode requires Tier 3 review", classification["signals"])
+
+    def test_risky_permission_mode_variant_spellings_are_normalized(self) -> None:
+        agents = {
+            "variant-agent": """---
+description: Example read-only agent.
+tools: Read
+permissionMode: bypass-permissions
+---
+## Output Format
+
+- Return structured results.
+""",
+        }
+
+        with temporary_repo("", agents):
+            exit_code, result = MODULE.execute_migration(
+                dry_run=True,
+                agent="variant-agent",
+                all_agents=False,
+                force=False,
+                output_format="toml",
+            )
+
+        classification = result["items"][0]["classification"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(classification["tier"], 3)
+        self.assertIn("permissionMode: bypass-permissions", classification["signals"])
+        self.assertIn("risky permissionMode requires Tier 3 review", classification["signals"])
+
     def test_single_agent_dry_run_reports_status_for_satisfied_and_blocked_agents(self) -> None:
         config_text = """
         [mcp_servers.chrome-devtools]

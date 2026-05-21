@@ -115,6 +115,16 @@ FRONTMATTER_KEY_ALIASES = {
 
 VALID_REASONING_EFFORTS = {"low", "medium", "high", "xhigh"}
 UNSUPPORTED_SOURCE_MCP_SERVERS = {"ide"}
+RISKY_PERMISSION_MODES = {"acceptedits", "bypasspermissions"}
+AGENT_TEAM_PATTERNS = (
+    "Agent Team",
+    "Agent Teams",
+    "Team Lead",
+    "teammate",
+    "shared task list",
+    "peer-to-peer",
+    "peer messaging",
+)
 
 
 @dataclass
@@ -329,6 +339,33 @@ def count_mcp_tools(tools_str: str) -> tuple[int, list[str], list[str]]:
     return count, sorted(servers), tool_names
 
 
+def _is_truthy_source_value(value: object) -> bool:
+    """Interpret common source frontmatter truthy values without broad coercion."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "1", "on"}
+    return bool(value)
+
+
+def _has_non_stop_hooks(hooks: object) -> bool:
+    """Return whether hooks contain lifecycle events beyond Stop."""
+    if isinstance(hooks, dict):
+        return any(str(key).lower() != "stop" for key in hooks)
+    if isinstance(hooks, list):
+        return any(str(item).lower() != "stop" for item in hooks)
+    hooks_text = str(hooks or "")
+    if not hooks_text:
+        return False
+    event_names = re.findall(r"\b([A-Z][A-Za-z]+)\b", hooks_text)
+    return any(event != "Stop" for event in event_names)
+
+
+def _normalize_permission_mode(value: object) -> str:
+    """Normalize Claude permissionMode spelling variants for risk checks."""
+    return re.sub(r"[-_\s]+", "", str(value or "").strip().lower())
+
+
 def has_gemini_tool(mcp_tool_names: list[str]) -> bool:
     """Check if agent has Gemini access via actual tool names (not server names)."""
     return any("gemini" in t.lower() for t in mcp_tool_names)
@@ -365,17 +402,55 @@ def classify_agent(name: str, frontmatter: dict, body: str) -> AgentClassificati
     has_hooks = isinstance(frontmatter.get("hooks"), dict) or "Stop" in str(frontmatter.get("hooks", ""))
     has_example_mcp_write = any(t in mcp_tool_names for t in ["save_note", "update_note", "delete_note"])
     has_initial_prompt = bool(frontmatter.get("initialPrompt"))
-    has_permission_mode = bool(frontmatter.get("permissionMode"))
+    permission_mode_raw = frontmatter.get("permissionMode", "")
+    permission_mode = str(permission_mode_raw).strip()
+    has_permission_mode = bool(permission_mode)
+    has_mcp_servers_field = "mcpServers" in frontmatter
+    has_background = _is_truthy_source_value(frontmatter.get("background"))
+    isolation = str(frontmatter.get("isolation", "")).strip().lower()
+    has_worktree_isolation = isolation == "worktree"
+    has_prompt_field = "prompt" in frontmatter
+    has_non_stop_hooks = _has_non_stop_hooks(frontmatter.get("hooks"))
+    body_lower = body.lower()
+    has_agent_team_signal = any(pattern.lower() in body_lower for pattern in AGENT_TEAM_PATTERNS)
     line_count = body.count("\n") + 1
 
     signals = []
     score = 100
     tier = 1
 
+    if has_mcp_servers_field:
+        signals.append("mcpServers field requires project config review")
+        score -= 3
+
+    if has_non_stop_hooks:
+        tier = max(tier, 3)
+        signals.append("agent-local non-Stop hooks")
+        score -= 12
+
     if has_hooks and has_write:
         tier = max(tier, 3)
         signals.append("hooks + write tools")
         score -= 15
+
+    if has_background:
+        tier = max(tier, 3)
+        signals.append("background subagent lifecycle")
+        score -= 10
+
+    if has_worktree_isolation:
+        tier = max(tier, 3)
+        signals.append("isolation: worktree")
+        score -= 10
+
+    if has_prompt_field:
+        signals.append("prompt field requires developer_instructions review")
+        score -= 3
+
+    if has_agent_team_signal:
+        tier = max(tier, 3)
+        signals.append("Agent Teams coordination")
+        score -= 10
 
     if mcp_count >= 20:
         tier = max(tier, 3)
@@ -409,7 +484,11 @@ def classify_agent(name: str, frontmatter: dict, body: str) -> AgentClassificati
         score -= 4
 
     if has_permission_mode:
-        signals.append(f"permissionMode: {frontmatter.get('permissionMode', '')}")
+        signals.append(f"permissionMode: {permission_mode_raw}")
+        if _normalize_permission_mode(permission_mode_raw) in RISKY_PERMISSION_MODES:
+            tier = max(tier, 3)
+            signals.append("risky permissionMode requires Tier 3 review")
+            score -= 12
         score -= 4
 
     if mcp_count > 0:
