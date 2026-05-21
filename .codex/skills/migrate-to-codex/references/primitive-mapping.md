@@ -105,8 +105,8 @@ Embedded agent rule:
 
 | Claude | Codex | Notes |
 | --- | --- | --- |
-| `WebSearch` | Built-in web search when available | Use the current browser/search capability in the session |
-| `WebFetch` | `terminal command tool` with `curl` or MCP | No dedicated fetch primitive |
+| `WebSearch` | `web_search` | Cached by default; use `live`/`--search` for current results; Responses API tool is `{ "type": "web_search" }` |
+| `WebFetch` | No direct Codex primitive | Use shell with network access for exact fetches; `web_search` `open_page`/`find_in_page` can cover research-style page inspection in reasoning-model API runs |
 
 ## MCP Namespace Normalization
 

@@ -24,6 +24,13 @@ assert SPEC.loader is not None
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
+PRIMITIVES_PATH = Path(__file__).resolve().parents[4] / "tools" / "migration_support" / "primitives.py"
+PRIMITIVES_SPEC = importlib.util.spec_from_file_location("migration_support_primitives", PRIMITIVES_PATH)
+SHARED_PRIMITIVES = importlib.util.module_from_spec(PRIMITIVES_SPEC)
+assert PRIMITIVES_SPEC.loader is not None
+sys.modules[PRIMITIVES_SPEC.name] = SHARED_PRIMITIVES
+PRIMITIVES_SPEC.loader.exec_module(SHARED_PRIMITIVES)
+
 
 def make_skill(body: str, name: str = "example-skill") -> str:
     return textwrap.dedent(
@@ -79,6 +86,32 @@ def temporary_repo(
 
 
 class SkillMigrationClassifierTests(unittest.TestCase):
+    def test_web_primitives_use_current_codex_mappings_in_both_tables(self) -> None:
+        text = "Call WebSearch first, then WebFetch for the source page.\n"
+
+        expected = (
+            "Call # CODEX: use web_search; cached by default, "
+            "live via --search when freshness matters first, "
+            "then # CODEX: no direct WebFetch primitive; use shell/curl "
+            "or HTTP client with network access "
+            "for the source page.\n"
+        )
+        self.assertEqual(MODULE.apply_primitive_mappings(text), expected)
+        self.assertEqual(SHARED_PRIMITIVES.apply_primitive_mappings(text), expected)
+
+    def test_webfetch_mapping_does_not_imply_direct_codex_primitive(self) -> None:
+        replacements = dict(MODULE.PRIMITIVE_REPLACEMENTS)
+        shared_replacements = dict(SHARED_PRIMITIVES.PRIMITIVE_REPLACEMENTS)
+
+        self.assertIn("no direct WebFetch primitive", replacements["WebFetch"])
+        self.assertEqual(replacements["WebFetch"], shared_replacements["WebFetch"])
+
+    def test_web_mapping_table_lines_are_not_rewritten(self) -> None:
+        text = "| `WebSearch` -> `search` | Use WebFetch after it |\n"
+
+        self.assertEqual(MODULE.apply_primitive_mappings(text), text)
+        self.assertEqual(SHARED_PRIMITIVES.apply_primitive_mappings(text), text)
+
     def test_redirected_skill_short_circuits_explicit_analysis(self) -> None:
         skill_packages = {
             "example-history-skill": {

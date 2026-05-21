@@ -66,10 +66,13 @@ PRIMITIVE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("CronCreate", "# NO_CODEX_EQUIVALENT: use external scheduler"),
     ("CronDelete", "# NO_CODEX_EQUIVALENT: use external scheduler"),
     ("CronList", "# NO_CODEX_EQUIVALENT: use external scheduler"),
+    ("WebSearch", "# CODEX: use web_search; cached by default, live via --search when freshness matters"),
+    ("WebFetch", "# CODEX: no direct WebFetch primitive; use shell/curl or HTTP client with network access"),
 )
 
 MAPPING_TABLE_PATTERN = re.compile(
-    r"(→|->|NO_CODEX_EQUIVALENT|RUNTIME_DEPENDENT|Codex Equivalent|Claude Primitive|fabricated|Previously|Does not exist)"
+    r"(→|->|NO_CODEX_EQUIVALENT|RUNTIME_DEPENDENT|# CODEX|Codex Equivalent|Claude Primitive|"
+    r"fabricated|Previously|Does not exist)"
 )
 INLINE_AGENT_PATTERN = re.compile(r"\bAgent\s*\(")
 INLINE_TASK_PATTERN = re.compile(r"\bTask\s*\(")
