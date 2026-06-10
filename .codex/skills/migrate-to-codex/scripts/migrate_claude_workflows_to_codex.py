@@ -19,6 +19,7 @@ Behavioral contract:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -40,11 +41,25 @@ def _find_repo_root() -> Path:
 
 REPO_ROOT = _find_repo_root()
 SOURCE_SKILLS_DIR = REPO_ROOT / ".claude" / "skills"
+SOURCE_COMMANDS_DIR = REPO_ROOT / ".claude" / "commands"
 TARGET_SKILLS_DIR = REPO_ROOT / ".codex" / "skills"
 SOURCE_AGENTS_DIR = REPO_ROOT / ".claude" / "agents"
 TARGET_AGENTS_DIR = REPO_ROOT / ".codex" / "agents"
+TARGET_HOOKS_PATH = REPO_ROOT / ".codex" / "hooks.json"
+GENERATED_HOOKS_MARKER = ".codex/skills/migrate-to-codex/scripts/migrate_claude_workflows_to_codex.py"
 GENERIC_AGENT_TYPES = {"", "general-purpose", "general_purpose", "sub-agent", "subagent"}
 PROHIBITED_FRONTMATTER_FIELDS = {"allowed-tools", "effort", "metadata"}
+SUPPORTED_HOOK_EVENTS = {
+    "PreToolUse",
+    "PostToolUse",
+    "SessionStart",
+    "UserPromptSubmit",
+    "Stop",
+}
+MATCHER_HOOK_EVENTS = {"PreToolUse", "PostToolUse", "SessionStart"}
+COMMAND_FILE_REFERENCE_PATTERN = re.compile(
+    r"(?<![\w/.-])@(?:~?/|\./|[A-Za-z0-9_.-]+(?:/|\b))[^\s`),\]}]*"
+)
 
 PRIMITIVE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     (
@@ -198,6 +213,38 @@ class AmbiguousSkillReference:
     source_has_codex_skill: bool
 
 
+@dataclass(frozen=True)
+class CommandConversion:
+    source_path: str
+    target_skill: str
+    target_path: str
+    description: str
+    manual_review_reasons: list[str]
+    collision_suffix_applied: bool
+    status: str
+
+
+@dataclass(frozen=True)
+class HookConversion:
+    source_path: str
+    target_path: str
+    event_name: str
+    matcher: str | None
+    command: str
+    timeout: int | None
+    status_message: str | None
+    manual_review_reasons: list[str]
+    status: str
+
+
+@dataclass(frozen=True)
+class SurfaceReport:
+    commands: list[CommandConversion]
+    hooks: list[HookConversion]
+    unsupported_hooks: list[dict[str, object]]
+    generated_artifacts: list[str]
+
+
 def _normalize_agent_token(value: str) -> str:
     return value.strip().lower()
 
@@ -292,7 +339,113 @@ def _serialize_result(result: MigrationResult) -> dict[str, object]:
         "status": result.status,
         "action": result.action,
         "classification": _serialize_classification(result.classification),
+        "project_surfaces": {"commands": [], "hooks": [], "reports": []},
     }
+
+
+def _command_status(conversion: CommandConversion) -> str:
+    return conversion.status
+
+
+def _hook_manual_review_reasons(report: SurfaceReport) -> list[str]:
+    reasons: list[str] = []
+    for hook in report.hooks:
+        reasons.extend(hook.manual_review_reasons)
+    for unsupported in report.unsupported_hooks:
+        reason = unsupported.get("reason")
+        if isinstance(reason, str):
+            reasons.append(reason)
+    return reasons
+
+
+def _serialize_surface_report(report: SurfaceReport) -> dict[str, object]:
+    commands = [
+        {
+            **asdict(command),
+            "status": _command_status(command),
+        }
+        for command in report.commands
+    ]
+    hooks = [asdict(hook) for hook in report.hooks]
+    return {
+        "commands": commands,
+        "hooks": hooks,
+        "reports": report.unsupported_hooks,
+        "hook_sources": sorted(
+            {hook.source_path for hook in report.hooks}
+            | {
+                str(item["source_path"])
+                for item in report.unsupported_hooks
+                if item.get("status") in {"unsupported-hook", "invalid-source-json"}
+                and item.get("source_path")
+            }
+        ),
+        "hook_artifact": ".codex/hooks.json" if report.hooks else None,
+        "converted_hook_count": len(report.hooks),
+        "unsupported_hook_count": len(report.unsupported_hooks),
+        "manual_review_reasons": _hook_manual_review_reasons(report),
+    }
+
+
+def empty_surface_report() -> SurfaceReport:
+    return SurfaceReport(commands=[], hooks=[], unsupported_hooks=[], generated_artifacts=[])
+
+
+def parse_markdown_frontmatter(text: str) -> tuple[dict, str]:
+    stripped = text.lstrip()
+    if not stripped.startswith("---\n"):
+        return {}, text
+
+    end_marker = stripped.find("\n---\n", 4)
+    if end_marker == -1:
+        return {}, text
+
+    frontmatter_text = stripped[4:end_marker]
+    body = stripped[end_marker + len("\n---\n") :]
+    try:
+        data = yaml.safe_load(frontmatter_text)
+    except yaml.YAMLError:
+        return {}, text
+    if not isinstance(data, dict):
+        return {}, body
+    return data, body
+
+
+def _command_frontmatter_parse_error(text: str) -> str | None:
+    stripped = text.lstrip()
+    if not stripped.startswith("---\n"):
+        return None
+    end_marker = stripped.find("\n---\n", 4)
+    if end_marker == -1:
+        return "malformed YAML frontmatter; preserved full source content as command body"
+    try:
+        yaml.safe_load(stripped[4:end_marker])
+    except yaml.YAMLError as exc:
+        return f"malformed YAML frontmatter; preserved full source content as command body: {exc}"
+    return None
+
+
+def format_codex_skill_frontmatter(name: str, description: str) -> str:
+    return yaml.safe_dump(
+        {"name": name, "description": description},
+        sort_keys=False,
+        allow_unicode=False,
+    ).strip()
+
+
+def manual_migration_block(notes: list[str]) -> str:
+    rendered_notes = "\n".join(f"- {note}" for note in notes)
+    return f"## MANUAL MIGRATION REQUIRED\n\n{rendered_notes}".rstrip()
+
+
+def slugify_generated_name(value: str) -> str:
+    ascii_value = value.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_value).strip("-")
+    return slug or "unnamed"
+
+
+def short_stable_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
 
 
 def _compute_fenced_code_states(lines: list[str]) -> list[bool]:
@@ -913,6 +1066,432 @@ def migrate_path(src: Path, dst: Path, dry_run: bool) -> None:
             shutil.copy2(src_file, dst_file)
 
 
+def _repo_relative(path: Path) -> str:
+    try:
+        return path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def iter_source_command_files() -> list[Path]:
+    if not SOURCE_COMMANDS_DIR.exists():
+        return []
+    return sorted(
+        (path for path in SOURCE_COMMANDS_DIR.rglob("*.md") if path.is_file()),
+        key=lambda path: path.relative_to(SOURCE_COMMANDS_DIR).as_posix(),
+    )
+
+
+def _command_source_name(command_file: Path) -> str:
+    relative = command_file.relative_to(SOURCE_COMMANDS_DIR).with_suffix("")
+    return "-".join(relative.parts)
+
+
+def _command_target_names(command_files: list[Path]) -> dict[Path, tuple[str, bool]]:
+    grouped: dict[str, list[Path]] = {}
+    for command_file in command_files:
+        normalized = slugify_generated_name(_command_source_name(command_file))
+        grouped.setdefault(f"command-{normalized}", []).append(command_file)
+
+    names: dict[Path, tuple[str, bool]] = {}
+    for base_name, files in grouped.items():
+        if len(files) == 1:
+            names[files[0]] = (base_name, False)
+            continue
+        for command_file in files:
+            relative = command_file.relative_to(SOURCE_COMMANDS_DIR).as_posix()
+            names[command_file] = (f"{base_name}-{short_stable_hash(relative)}", True)
+    return names
+
+
+def _command_manual_review_reasons(
+    *,
+    source_path: str,
+    frontmatter: dict,
+    body: str,
+    parse_error: str | None,
+) -> list[str]:
+    reasons = [
+        f"Migrated from `{source_path}`. Review provider-specific slash-command behavior before relying on this skill."
+    ]
+    if parse_error:
+        reasons.append(parse_error)
+    if "$ARGUMENTS" in body:
+        reasons.append("Rewrite provider argument placeholders into natural-language Codex instructions.")
+    if re.search(r"(?<!\w)\$\d+\b", body):
+        reasons.append("Rewrite positional placeholders into explicit user-input requirements.")
+    if re.search(r"{{[^}\n]+}}", body):
+        reasons.append("Rewrite template variables into explicit instructions.")
+    if re.search(r"!`[^`]+`", body):
+        reasons.append("Replace shell interpolation with explicit Codex instructions to run the command when needed.")
+    if COMMAND_FILE_REFERENCE_PATTERN.search(body):
+        reasons.append("Verify Codex should read referenced @ files explicitly.")
+    unsupported_fields = sorted(str(key) for key in frontmatter if key != "description")
+    if unsupported_fields:
+        reasons.append(
+            "Review unsupported Claude command frontmatter fields: "
+            + ", ".join(unsupported_fields)
+            + "."
+        )
+    return reasons
+
+
+def render_command_skill(command_file: Path, target_skill: str) -> tuple[str, str, list[str], str]:
+    source_path = _repo_relative(command_file)
+    source_name = _command_source_name(command_file)
+    source_text = command_file.read_text(encoding="utf-8")
+    parse_error = _command_frontmatter_parse_error(source_text)
+    frontmatter, body = parse_markdown_frontmatter(source_text)
+    if parse_error:
+        frontmatter = {}
+        body = source_text
+
+    description_value = frontmatter.get("description")
+    description = (
+        str(description_value).strip()
+        if isinstance(description_value, str) and description_value.strip()
+        else f"Run the migrated Claude command `{source_name}`."
+    )
+    manual_review_reasons = _command_manual_review_reasons(
+        source_path=source_path,
+        frontmatter=frontmatter,
+        body=body,
+        parse_error=parse_error,
+    )
+    frontmatter_text = format_codex_skill_frontmatter(target_skill, description)
+    content = (
+        f"---\n{frontmatter_text}\n---\n\n"
+        f"# {target_skill}\n\n"
+        f"Use this skill when the user asks to run the migrated Claude command `{source_name}`.\n\n"
+        "## Command Template\n\n"
+        f"{body.strip()}\n\n"
+        f"{manual_migration_block(manual_review_reasons)}\n"
+    )
+    return content, description, manual_review_reasons, source_name
+
+
+def convert_commands(dry_run: bool, analysis_only: bool) -> list[CommandConversion]:
+    command_files = iter_source_command_files()
+    target_names = _command_target_names(command_files)
+    conversions: list[CommandConversion] = []
+
+    for command_file in command_files:
+        target_skill, collision_suffix_applied = target_names[command_file]
+        target_path = TARGET_SKILLS_DIR / target_skill / "SKILL.md"
+        content, description, manual_review_reasons, _source_name = render_command_skill(
+            command_file, target_skill
+        )
+        status = "manual-review-required"
+        if target_path.exists() and not collision_suffix_applied:
+            existing_text = target_path.read_text(encoding="utf-8")
+            if "Migrated from `.claude/commands/" not in existing_text:
+                status = "target-collision"
+                manual_review_reasons = [
+                    *manual_review_reasons,
+                    "Target skill already exists and does not look command-generated; merge manually.",
+                ]
+
+        conversion = CommandConversion(
+            source_path=_repo_relative(command_file),
+            target_skill=target_skill,
+            target_path=_repo_relative(target_path),
+            description=description,
+            manual_review_reasons=manual_review_reasons,
+            collision_suffix_applied=collision_suffix_applied,
+            status=status,
+        )
+        conversions.append(conversion)
+
+        if analysis_only or dry_run or status == "target-collision":
+            continue
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(content, encoding="utf-8")
+
+    return conversions
+
+
+def iter_hook_settings_files() -> list[Path]:
+    return [
+        path
+        for path in (REPO_ROOT / ".claude" / "settings.json", REPO_ROOT / ".claude" / "settings.local.json")
+        if path.exists()
+    ]
+
+
+def _read_json(path: Path) -> tuple[object | None, str | None]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except json.JSONDecodeError as exc:
+        return None, str(exc)
+
+
+def _hook_reason_prefix(reason: str) -> str:
+    return f"Check before using: {reason}"
+
+
+def _parse_hook_timeout(entry: dict[str, object], reasons: list[str]) -> int | None:
+    value = entry.get("timeout")
+    if "timeout" in entry and "timeoutSec" in entry:
+        reasons.append(
+            _hook_reason_prefix("both timeout and timeoutSec were present; timeout was preferred.")
+        )
+    elif "timeoutSec" in entry:
+        value = entry.get("timeoutSec")
+
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        reasons.append(_hook_reason_prefix(f"invalid timeout value omitted: {value!r}."))
+        return None
+
+
+def _unsupported_hook(
+    *,
+    source_path: str,
+    event_name: str,
+    reason: str,
+    matcher: str | None = None,
+    status: str = "unsupported-hook",
+) -> dict[str, object]:
+    return {
+        "source_path": source_path,
+        "target_path": ".codex/hooks.json",
+        "event_name": event_name,
+        "matcher": matcher,
+        "status": status,
+        "reason": reason,
+        "manual_review_reasons": [reason],
+    }
+
+
+def _convert_hook_entry(
+    *,
+    source_path: str,
+    event_name: str,
+    matcher_group: dict[str, object],
+    hook_entry: dict[str, object],
+) -> tuple[HookConversion | None, dict[str, object] | None]:
+    matcher_value = matcher_group.get("matcher")
+    matcher = str(matcher_value) if isinstance(matcher_value, str) and matcher_value else None
+    reasons = [
+        _hook_reason_prefix("Codex hook behavior differs from Claude hooks.")
+    ]
+
+    hook_type = hook_entry.get("type")
+    if hook_type not in (None, "command"):
+        return None, _unsupported_hook(
+            source_path=source_path,
+            event_name=event_name,
+            matcher=matcher,
+            reason=_hook_reason_prefix(f"unsupported non-command hook type: {hook_type!r}."),
+        )
+    if bool(hook_entry.get("async")):
+        return None, _unsupported_hook(
+            source_path=source_path,
+            event_name=event_name,
+            matcher=matcher,
+            reason=_hook_reason_prefix("async Claude hooks require manual rewrite."),
+        )
+
+    command = hook_entry.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None, _unsupported_hook(
+            source_path=source_path,
+            event_name=event_name,
+            matcher=matcher,
+            reason=_hook_reason_prefix("hook command is missing or blank."),
+        )
+
+    if "if" in matcher_group:
+        reasons.append(_hook_reason_prefix("Claude hook conditionals were omitted."))
+
+    output_matcher = matcher
+    if event_name not in MATCHER_HOOK_EVENTS and matcher is not None:
+        output_matcher = None
+        reasons.append(_hook_reason_prefix(f"matcher omitted for {event_name} hooks."))
+
+    timeout = _parse_hook_timeout(hook_entry, reasons)
+    status_message_value = hook_entry.get("statusMessage")
+    status_message = (
+        status_message_value if isinstance(status_message_value, str) else None
+    )
+
+    return (
+        HookConversion(
+            source_path=source_path,
+            target_path=".codex/hooks.json",
+            event_name=event_name,
+            matcher=output_matcher,
+            command=command,
+            timeout=timeout,
+            status_message=status_message,
+            manual_review_reasons=reasons,
+            status="converted-hook-review-required",
+        ),
+        None,
+    )
+
+
+def discover_hook_conversions() -> tuple[list[HookConversion], list[dict[str, object]]]:
+    conversions: list[HookConversion] = []
+    unsupported: list[dict[str, object]] = []
+
+    for settings_path in iter_hook_settings_files():
+        source_path = _repo_relative(settings_path)
+        payload, error = _read_json(settings_path)
+        if error:
+            unsupported.append(
+                _unsupported_hook(
+                    source_path=source_path,
+                    event_name="",
+                    status="invalid-source-json",
+                    reason=f"invalid-source-json: {error}",
+                )
+            )
+            continue
+        if not isinstance(payload, dict):
+            continue
+        hooks = payload.get("hooks")
+        if not isinstance(hooks, dict):
+            continue
+
+        for event_name, matcher_groups in hooks.items():
+            if event_name not in SUPPORTED_HOOK_EVENTS:
+                unsupported.append(
+                    _unsupported_hook(
+                        source_path=source_path,
+                        event_name=str(event_name),
+                        reason=_hook_reason_prefix(f"unsupported hook event: {event_name}."),
+                    )
+                )
+                continue
+            if not isinstance(matcher_groups, list):
+                unsupported.append(
+                    _unsupported_hook(
+                        source_path=source_path,
+                        event_name=str(event_name),
+                        reason=_hook_reason_prefix("hook event value is not a list."),
+                    )
+                )
+                continue
+            for matcher_group in matcher_groups:
+                if not isinstance(matcher_group, dict):
+                    unsupported.append(
+                        _unsupported_hook(
+                            source_path=source_path,
+                            event_name=str(event_name),
+                            reason=_hook_reason_prefix("hook matcher group is not an object."),
+                        )
+                    )
+                    continue
+                hook_entries = matcher_group.get("hooks")
+                if not isinstance(hook_entries, list):
+                    unsupported.append(
+                        _unsupported_hook(
+                            source_path=source_path,
+                            event_name=str(event_name),
+                            reason=_hook_reason_prefix("hook matcher group has no hook list."),
+                        )
+                    )
+                    continue
+                for hook_entry in hook_entries:
+                    if not isinstance(hook_entry, dict):
+                        unsupported.append(
+                            _unsupported_hook(
+                                source_path=source_path,
+                                event_name=str(event_name),
+                                reason=_hook_reason_prefix("hook entry is not an object."),
+                            )
+                        )
+                        continue
+                    conversion, unsupported_item = _convert_hook_entry(
+                        source_path=source_path,
+                        event_name=str(event_name),
+                        matcher_group=matcher_group,
+                        hook_entry=hook_entry,
+                    )
+                    if conversion is not None:
+                        conversions.append(conversion)
+                    if unsupported_item is not None:
+                        unsupported.append(unsupported_item)
+
+    return conversions, unsupported
+
+
+def _render_hooks_payload(conversions: list[HookConversion]) -> dict[str, object]:
+    hooks: dict[str, list[dict[str, object]]] = {}
+    for conversion in conversions:
+        group: dict[str, object] = {"hooks": [{"type": "command", "command": conversion.command}]}
+        if conversion.matcher is not None:
+            group["matcher"] = conversion.matcher
+        hook_entry = group["hooks"][0]
+        if conversion.timeout is not None:
+            hook_entry["timeout"] = conversion.timeout
+        if conversion.status_message is not None:
+            hook_entry["statusMessage"] = conversion.status_message
+        hooks.setdefault(conversion.event_name, []).append(group)
+    return {"_generated_by": GENERATED_HOOKS_MARKER, "hooks": hooks}
+
+
+def _existing_hooks_json_is_generated(path: Path) -> bool:
+    if not path.exists():
+        return True
+    payload, error = _read_json(path)
+    if error or not isinstance(payload, dict):
+        return False
+    return payload.get("_generated_by") == GENERATED_HOOKS_MARKER
+
+
+def convert_hooks(dry_run: bool, analysis_only: bool) -> tuple[list[HookConversion], list[dict[str, object]], bool]:
+    conversions, unsupported = discover_hook_conversions()
+    if not conversions:
+        return conversions, unsupported, False
+
+    if TARGET_HOOKS_PATH.exists() and not _existing_hooks_json_is_generated(TARGET_HOOKS_PATH):
+        unsupported.append(
+            _unsupported_hook(
+                source_path=".codex/hooks.json",
+                event_name="",
+                status="target-collision",
+                reason=(
+                    "Check before using: existing .codex/hooks.json appears user-authored; "
+                    "merge generated hooks manually."
+                ),
+            )
+        )
+        return conversions, unsupported, False
+
+    if dry_run or analysis_only:
+        return conversions, unsupported, False
+
+    TARGET_HOOKS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = _render_hooks_payload(conversions)
+    TARGET_HOOKS_PATH.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return conversions, unsupported, True
+
+
+def migrate_project_surfaces(dry_run: bool, analysis_only: bool) -> SurfaceReport:
+    commands = convert_commands(dry_run=dry_run, analysis_only=analysis_only)
+    hooks, unsupported_hooks, hooks_written = convert_hooks(
+        dry_run=dry_run, analysis_only=analysis_only
+    )
+    generated_artifacts = [
+        command.target_path
+        for command in commands
+        if command.status != "target-collision" and not (dry_run or analysis_only)
+    ]
+    if hooks_written:
+        generated_artifacts.append(".codex/hooks.json")
+    return SurfaceReport(
+        commands=commands,
+        hooks=hooks,
+        unsupported_hooks=unsupported_hooks,
+        generated_artifacts=generated_artifacts,
+    )
+
+
 def is_archived_or_redirected(skill_md: Path) -> bool:
     first_lines = skill_md.read_text(encoding="utf-8")[:500].upper()
     return "ARCHIVED" in first_lines or "REDIRECTED" in first_lines
@@ -931,6 +1510,8 @@ def redirected_or_archived_summary(skill_md: Path) -> tuple[str, str | None]:
 
 
 def iter_source_skill_dirs() -> list[Path]:
+    if not SOURCE_SKILLS_DIR.exists():
+        return []
     skill_dirs: list[Path] = []
     for skill_dir in sorted(SOURCE_SKILLS_DIR.iterdir()):
         if not skill_dir.is_dir():
@@ -1109,6 +1690,58 @@ def migrate_all(
     return results
 
 
+def _surface_summary(report: SurfaceReport) -> dict[str, int]:
+    command_manual = sum(
+        1
+        for command in report.commands
+        if command.status in {"manual-review-required", "target-collision"}
+    )
+    hook_manual = len(report.hooks) + len(report.unsupported_hooks)
+    return {
+        "commands_discovered": len(report.commands),
+        "commands_generated": len(
+            [
+                command
+                for command in report.commands
+                if command.status != "target-collision"
+            ]
+        ),
+        "hooks_generated": 1 if report.hooks else 0,
+        "hook_entries_generated": len(report.hooks),
+        "manual_review_items": command_manual + hook_manual,
+    }
+
+
+def print_project_surface_report(report: SurfaceReport) -> None:
+    summary = _surface_summary(report)
+    print("\nProject surfaces:")
+    print(f"  Commands discovered: {summary['commands_discovered']}")
+    print(f"  Command skills generated: {summary['commands_generated']}")
+    print(f"  Hook entries generated: {summary['hook_entries_generated']}")
+    print(f"  Manual review items: {summary['manual_review_items']}")
+
+    for command in report.commands:
+        detail = f"migrated from {command.source_path}"
+        if command.status == "manual-review-required" and len(command.manual_review_reasons) > 1:
+            detail = command.manual_review_reasons[1]
+        elif command.status == "target-collision":
+            detail = "target exists; merge manually"
+        print(f"  {command.status}: {command.target_path} - {detail}")
+
+    for hook in report.hooks:
+        print(
+            f"  {hook.status}: {hook.target_path} - Check before using; Codex hook behavior differs from Claude hooks"
+        )
+
+    for item in report.unsupported_hooks:
+        source = item.get("source_path", "")
+        event = item.get("event_name", "")
+        status = item.get("status", "unsupported-hook")
+        reason = item.get("reason", "")
+        suffix = f" hooks.{event}" if event else ""
+        print(f"  {status}: {source}{suffix} - {reason}")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Migrate source skills to Codex-compatible artifacts."
@@ -1163,6 +1796,12 @@ def main() -> int:
         analysis_only=args.analysis_only,
         emit_text=not args.json_output,
     )
+    surface_report = migrate_project_surfaces(
+        dry_run=args.dry_run,
+        analysis_only=args.analysis_only,
+    )
+    if not args.json_output:
+        print_project_surface_report(surface_report)
     if args.json_output:
         by_status = {
             STATUS_MECHANICAL_SAFE: 0,
@@ -1173,15 +1812,24 @@ def main() -> int:
         for result in results:
             if result.status in by_status:
                 by_status[result.status] += 1
+        surface_summary = _surface_summary(surface_report)
         print(
             json.dumps(
                 {
+                    "mode": "skill_migration",
+                    "scope": {"all_skills": True},
                     "results": [_serialize_result(result) for result in results],
                     "summary": {
                         "total_analyzed": len(results),
                         "by_status": by_status,
                         "mode": "analysis-only" if args.analysis_only else "transform",
+                        "mechanical_safe": by_status[STATUS_MECHANICAL_SAFE],
+                        "refactor_required": by_status[STATUS_REFACTOR_REQUIRED],
+                        "manual_review_required": by_status[STATUS_MANUAL_REVIEW_REQUIRED],
+                        "blocked": by_status[STATUS_BLOCKED],
+                        **surface_summary,
                     },
+                    "project_surfaces": _serialize_surface_report(surface_report),
                 },
                 indent=2,
             )

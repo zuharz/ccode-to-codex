@@ -131,10 +131,24 @@ Codex infers access from sandbox mode, not from frontmatter tool lists.
 ## Hook System Asymmetry
 
 Codex does not provide Claude's broad hook surface. Hook-heavy workflows need
-explicit redesign, not mechanical translation.
+explicit redesign, not mechanical translation. The migrator only preserves
+project-local command handlers from Claude settings files, and the generated
+Codex hooks config is always "Check before using."
 
 | Source behavior | Codex reality | Migration consequence |
 | --- | --- | --- |
 | Prompt mutation in hooks | No prompt mutation | Left-shift the logic before execution |
 | Tool-pattern hooks | Event-level capability only | Do not assume tool-conditional interception exists |
 | Complex hook pipelines | Narrower lifecycle surface | Treat as Tier 3 |
+
+Hook conversion limits:
+
+- Command handlers are copied verbatim; non-command hook types are reported for
+  manual review.
+- `async` hooks, conditional `if` blocks, prompt mutation, and provider-specific
+  matcher behavior require manual review.
+- Matchers are preserved only for `PreToolUse`, `PostToolUse`, and
+  `SessionStart`; `UserPromptSubmit` and `Stop` matcher behavior is omitted and
+  reported.
+- Generated hook config does not make a migration native. Validate it with
+  `python3 tools/migration_support/validate_names.py --check environment-readiness --codex-home .codex`.

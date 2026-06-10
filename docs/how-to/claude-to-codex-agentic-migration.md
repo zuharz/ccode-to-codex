@@ -14,7 +14,8 @@ You are an operator with:
 - Python 3.11+ available on `PATH`.
 - OpenAI Codex CLI installed locally when you want to exercise migrated outputs.
 - A target repository with Claude source inputs under `.claude/skills/` and/or
-  `.claude/agents/`.
+  `.claude/agents/`. Optional project-level inputs may also exist under
+  `.claude/commands/` and `.claude/settings.json` hook settings.
 - This repository checked out, with `requirements.txt` installed:
 
   ```bash
@@ -28,12 +29,16 @@ Claude source artifacts -> Codex migration skills -> Codex-facing outputs
 ```
 
 The `.claude/skills/` and `.claude/agents/` directories are source input only.
-The migration reads them, preserves them, and writes converted artifacts under
-`.codex/`.
+For batch skill migration, `.claude/commands/**/*.md` and project-local Claude
+settings hooks are also source input. The migration reads them, preserves them,
+and writes converted artifacts under `.codex/`.
 
 A Codex skill package is a directory under `.codex/skills/<name>/` containing
 `SKILL.md` plus optional `scripts/`, `references/`, `assets/`, or `tests/`.
 A Codex custom agent is a TOML file under `.codex/agents/<name>.toml`.
+Command-derived skills are written as `.codex/skills/command-*/SKILL.md`.
+Converted command hooks are written to `.codex/hooks.json` and must be checked
+before use.
 
 The core migration rule is preservation-first: keep the source workflow's
 intent and constraints, then map to Codex-native primitives only when the
@@ -68,15 +73,19 @@ that tree is migration input.
 
 1. **Stage Claude inputs.** Put source skills under
    `.claude/skills/<name>/SKILL.md` and source agents under
-   `.claude/agents/<name>.md`.
+   `.claude/agents/<name>.md`. Optionally stage slash commands under
+   `.claude/commands/**/*.md` and project-local hooks in `.claude/settings.json`
+   or `.claude/settings.local.json`.
 
 2. **Confirm Codex migration skills are installed.** The target repository
    should have `migrate-to-codex`, `migrate-agents-to-codex`,
    `verify-skill-migration`, and `migration-dashboard` under `.codex/skills/`.
 
 3. **Preview or assess before writing.** For skills, run `migrate-to-codex` in
-   preview or analysis mode. For agents, run `migrate-agents-to-codex` in
-   preview or dry-run mode. Resolve blockers before live writes.
+   preview or analysis mode. Named `--skill <name>` runs stay skill-only. Batch
+   runs (`--all` or zero-argument execution) also report command and hook
+   surfaces. For agents, run `migrate-agents-to-codex` in preview or dry-run
+   mode. Resolve blockers before live writes.
 
 4. **Run the live migration.** Skill outputs are written to `.codex/skills/`.
    Agent outputs are written to `.codex/agents/`, with TOML as the preferred
@@ -101,7 +110,14 @@ python3 .codex/skills/migrate-to-codex/scripts/run_migration_workflow.py \
 python3 .codex/skills/migrate-agents-to-codex/scripts/run_agent_migration_workflow.py \
   --preview --agent <agent-name> --json
 
+python3 .codex/skills/migrate-to-codex/scripts/migrate_claude_workflows_to_codex.py \
+  --all --dry-run --json
+
+python3 .codex/skills/migrate-to-codex/scripts/migrate_claude_workflows_to_codex.py \
+  --analysis-only --json
+
 python3 tools/migration_support/validate_names.py --scan-dir .codex/skills
+python3 tools/migration_support/validate_names.py --check environment-readiness --codex-home .codex
 python3 tools/migration_support/validate_names.py --scan-dir examples
 python3 tools/migration_support/tracker.py --write
 python3 .codex/skills/migration-dashboard/scripts/analyze_migration.py --status
@@ -128,6 +144,8 @@ staged and the operational Codex migration skills are available under
 
 - Skill and agent identifiers are lowercase kebab-case.
 - Skill packages have readable `SKILL.md` files with valid frontmatter.
+- Optional `.codex/hooks.json` parses and referenced hook commands look
+  available, through the `environment-readiness` check.
 - Paths stay within recognized roots such as `.codex/skills/`, `.codex/agents/`,
   `examples/`, and supported target-repo prefixes.
 - Stale paths, unresolved references, executable primitive remnants, and other
@@ -142,6 +160,10 @@ The script is authoritative; read it for the full set of checks.
   cutover task.
 - Generated artifacts are not automatically native. Review the result and
   complete nativeness review before relying on migrated workflows.
+- Command-generated skills and converted hook config preserve Claude behavior
+  visibly but remain review-required. Hook conversion preserves command
+  handlers only; async hooks, conditionals, non-command handlers, prompt
+  mutation, and matcher semantics need manual review.
 - Non-standard Claude input layouts may need to be staged manually before
   migration.
 - The tracker state schema (`migration-state.json`) is not stable; do not build
