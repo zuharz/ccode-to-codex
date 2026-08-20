@@ -6,3 +6,6 @@ __pycache__/
 .DS_Store
 sync-report.md
 AGENTS.md
+
+# Private Superpowers development artifacts
+docs/superpowers/
